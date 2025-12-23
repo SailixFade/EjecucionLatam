@@ -1,0 +1,97 @@
+
+name: REST API Scheduler (Alsea Delivery Copy Ticket)
+
+on:
+  schedule:
+    - cron: '0 8 * * *'  # Ejecuta todos los días a las 08:00 UTC. Ajusta si lo necesitas.
+  workflow_dispatch:      # Permite ejecución manual desde la UI
+
+jobs:
+  call-api:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Preparar parámetros dinámicos (fromDate, toDate, retry)
+        id: params
+        shell: bash
+        run: |
+          # fromDate = hoy - 2 días (dd-MM-yyyy)
+          FROM_DATE=$(date -d '2 days ago' +%d-%m-%Y)
+          # toDate = hoy - 1 día (dd-MM-yyyy)
+          TO_DATE=$(date -d '1 day ago' +%d-%m-%Y)
+          # retry = yyyymmddHHMM01
+          RETRY="$(date +%Y%m%d%H%M)01"
+
+          echo "FROM_DATE=${FROM_DATE}"
+          echo "TO_DATE=${TO_DATE}"
+          echo "RETRY=${RETRY}"
+
+          # Exportar a outputs para otros pasos
+          echo "from_date=${FROM_DATE}" >> $GITHUB_OUTPUT
+          echo "to_date=${TO_DATE}" >> $GITHUB_OUTPUT
+          echo "retry=${RETRY}" >> $GITHUB_OUTPUT
+
+      - name: Llamar API REST (GET corp.bi.alsea.com.mx)
+        id: call
+        shell: bash
+        env:
+          FROM_DATE: ${{ steps.params.outputs.from_date }}
+          TO_DATE:   ${{ steps.params.outputs.to_date }}
+          RETRY:     ${{ steps.params.outputs.retry }}
+          API_URL:   "https://corp.bi.alsea.com.mx/delivery/copy/ticket/datecountry"
+          AUTH_TOKEN: ${{ secrets.API_TOKEN }}   # Define este secret en Settings > Secrets > Actions
+        run: |
+          set -euo pipefail
+
+          # Construir la URL con query string dinámico
+          QS="fromDate=${FROM_DATE}&toDate=${TO_DATE}&retry=${RETRY}&marcas=1,2,5,6,12,15&paises=3,4,5,6"
+          FULL_URL="${API_URL}?${QS}"
+
+          echo "Invocando: ${FULL_URL}"
+
+          # Si tu API NO requiere Authorization, puedes eliminar el header correspondiente
+          # Guardar respuesta y código de estado
+          HTTP_STATUS=$(mktemp)
+          curl -sS -w "%{http_code}" -o response.json \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${AUTH_TOKEN}" \
+            "${FULL_URL}" > "${HTTP_STATUS}"
+
+          STATUS_CODE=$(cat "${HTTP_STATUS}")
+          echo "HTTP status code: ${STATUS_CODE}"
+
+          # Fallar el job si la respuesta no es 2xx
+          case "${STATUS_CODE}" in
+            200|201|202|204)
+              echo "Llamada exitosa."
+              ;;
+            *)
+              echo "Fallo en la llamada. Código: ${STATUS_CODE}"
+              echo "Body de respuesta (truncado si es muy largo):"
+              head -c 2000 response.json || true
+              exit 1
+              ;;
+          esac
+
+      - name: Publicar respuesta como artefacto (opcional)
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-response-${{ steps.params.outputs.retry }}
+          path: response.json
+
+      # (Opcional) Hacer commit de la respuesta en el repo
+      # Descomenta este bloque si quieres guardar response.json con commit.
+      # - name: Checkout del repo
+      #   uses: actions/checkout@v4
+      #
+      # - name: Guardar response.json en el repo (opcional)
+      #   shell: bash
+      #   run: |
+      #     mkdir -p api_responses
+      #     cp response.json "api_responses/response_${{ steps.params.outputs.retry }}.json"
+      #     git config user.name "github-actions[bot]"
+      #     git config user.email "github-actions[bot]@users.noreply.github.com"
+      #     git add api_responses/
+      #     git commit -m "Guardar respuesta API - retry ${{ steps.params.outputs.retry }}"
+      #     git push
